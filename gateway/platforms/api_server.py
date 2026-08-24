@@ -145,6 +145,7 @@ from gateway.platforms.base import (
     is_network_accessible,
     validate_media_delivery_path,
 )
+from gateway.platforms import run_idempotency as _run_idempotency
 from agent.redact import redact_sensitive_text
 from agent.interrupt_compat import request_hard_interrupt
 from gateway.readiness import collect_runtime_readiness
@@ -1390,6 +1391,25 @@ def _make_request_fingerprint(body: Dict[str, Any], keys: List[str]) -> str:
     return sha256(repr(subset).encode("utf-8")).hexdigest()
 
 
+def _make_run_request_fingerprint(
+    body: Dict[str, Any],
+    *,
+    gateway_session_key: Optional[str],
+) -> str:
+    """Fingerprint the complete execution contract for a durable run key."""
+
+    canonical = json.dumps(
+        {
+            "body": body,
+            "gateway_session_key": gateway_session_key,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _derive_chat_session_id(
     system_prompt: Optional[str],
     first_user_message: str,
@@ -1568,6 +1588,11 @@ class APIServerAdapter(BasePlatformAdapter):
         self._session_dbs: Dict[str, Any] = {}
         self._session_db_cache_lock = threading.Lock()
         self._session_db_cache_closed = False
+        # Durable /v1/runs idempotency reservations are isolated by resolved
+        # profile home and caller credential fingerprint. The store owns only
+        # admission identity, not execution or result persistence.
+        self._run_idempotency_stores: Dict[str, Any] = {}
+        self._run_idempotency_store_lock = asyncio.Lock()
         # Last-known-good resolved model per session (keyed by gateway_session_key
         # ONLY — never session_id, which rotates/is ephemeral for one-off API
         # server requests; "*" is the process-wide fallback), mirroring
@@ -1916,6 +1941,33 @@ class APIServerAdapter(BasePlatformAdapter):
                 type(exc).__name__,
             )
             return ""
+
+    async def _ensure_run_idempotency_store(self) -> Any:
+        """Get the durable idempotency store for the active request scope."""
+
+        profile = _api_request_profile.get() or "default"
+        try:
+            from hermes_constants import get_hermes_home
+
+            home = Path(get_hermes_home()).expanduser().resolve()
+        except Exception as error:
+            raise RuntimeError("run idempotency home unavailable") from error
+        key_fingerprint = hashlib.sha256(
+            self._expected_api_key().encode("utf-8")
+        ).hexdigest()
+        cache_key = f"{home}\x00{profile}\x00{key_fingerprint}"
+        async with self._run_idempotency_store_lock:
+            existing = self._run_idempotency_stores.get(cache_key)
+            if existing is not None:
+                return existing
+            store = await asyncio.to_thread(
+                _run_idempotency.RunIdempotencyStore,
+                home=home,
+                profile=profile,
+                api_key_fingerprint=key_fingerprint,
+            )
+            self._run_idempotency_stores[cache_key] = store
+            return store
 
     def _check_auth(self, request: "web.Request") -> Optional["web.Response"]:
         """
@@ -7655,7 +7707,79 @@ class APIServerAdapter(BasePlatformAdapter):
         if selection_error:
             return web.json_response(_openai_error(selection_error), status=400)
 
-        run_id = f"run_{uuid.uuid4().hex}"
+        # A durable reservation owns the run identity before a task can be
+        # spawned. Replays return the same run_id indefinitely; reusing a key
+        # for a different execution contract is a conflict, not a second run.
+        idempotency_key = request.headers.get("Idempotency-Key")
+        idempotency_store = None
+        reservation = None
+        if idempotency_key is not None:
+            try:
+                request_fingerprint = _make_run_request_fingerprint(
+                    body,
+                    gateway_session_key=gateway_session_key,
+                )
+                idempotency_store = await self._ensure_run_idempotency_store()
+                reservation = await asyncio.to_thread(
+                    idempotency_store.reserve,
+                    key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                )
+            except _run_idempotency.InvalidRunIdempotencyKey as error:
+                return web.json_response(
+                    _openai_error(
+                        str(error),
+                        code="invalid_idempotency_key",
+                    ),
+                    status=400,
+                )
+            except _run_idempotency.RunIdempotencyConflict as error:
+                return web.json_response(
+                    _openai_error(
+                        str(error),
+                        code="idempotency_conflict",
+                    ),
+                    status=409,
+                )
+            except Exception:
+                logger.exception("[api_server] durable run reservation failed")
+                return web.json_response(
+                    _openai_error(
+                        "Run idempotency storage is temporarily unavailable",
+                        code="idempotency_store_unavailable",
+                    ),
+                    status=503,
+                    headers={"Retry-After": "1"},
+                )
+
+            if not reservation.created:
+                run_id = reservation.run_id
+                if run_id not in self._run_statuses:
+                    recovered_session_id = session_id or run_id
+                    self._set_run_status(
+                        run_id,
+                        "recovery_required",
+                        session_id=str(recovered_session_id),
+                        last_event="run.idempotency_replayed_after_restart",
+                        recovery_required=True,
+                        created_at=reservation.created_at,
+                    )
+                response_headers = (
+                    {"X-Hermes-Session-Key": gateway_session_key}
+                    if gateway_session_key
+                    else {}
+                )
+                return web.json_response(
+                    {
+                        "run_id": run_id,
+                        "status": self._run_statuses[run_id]["status"],
+                        "idempotent_replay": True,
+                    },
+                    status=202,
+                    headers=response_headers,
+                )
+
+        run_id = reservation.run_id if reservation is not None else f"run_{uuid.uuid4().hex}"
         session_id = session_id or run_id
         # Approval queues gate host-side tool execution and must be isolated
         # per API run.  Client-provided session IDs and memory session keys are
@@ -7977,6 +8101,31 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._active_run_tasks.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
                 self._stopping_run_ids.discard(run_id)
+
+        if idempotency_store is not None:
+            try:
+                await asyncio.to_thread(
+                    idempotency_store.mark_accepted,
+                    key=idempotency_key,
+                    run_id=run_id,
+                )
+            except Exception:
+                logger.exception(
+                    "[api_server] failed to accept durable run reservation run=%s",
+                    run_id,
+                )
+                self._run_streams.pop(run_id, None)
+                self._run_streams_created.pop(run_id, None)
+                self._run_approval_sessions.pop(run_id, None)
+                self._run_statuses.pop(run_id, None)
+                return web.json_response(
+                    _openai_error(
+                        "Run idempotency storage is temporarily unavailable",
+                        code="idempotency_store_unavailable",
+                    ),
+                    status=503,
+                    headers={"Retry-After": "1"},
+                )
 
         self._activate_admitted_request()
         task = asyncio.create_task(_run_and_close())

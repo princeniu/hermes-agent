@@ -12,7 +12,7 @@ Covers:
 import asyncio
 import threading
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
@@ -25,6 +25,7 @@ from gateway.platforms.api_server import (
     cors_middleware,
     security_headers_middleware,
 )
+from gateway.platforms.run_idempotency import RunIdempotencyStore
 from tools import approval as approval_mod
 
 
@@ -65,6 +66,16 @@ def _make_adapter(api_key: str = "") -> APIServerAdapter:
     config = PlatformConfig(enabled=True, extra=extra)
     adapter = APIServerAdapter(config)
     return adapter
+
+
+def _install_run_idempotency_store(adapter, tmp_path, *, profile="default"):
+    store = RunIdempotencyStore(
+        home=tmp_path,
+        profile=profile,
+        api_key_fingerprint="test-api-key-fingerprint",
+    )
+    adapter._ensure_run_idempotency_store = AsyncMock(return_value=store)
+    return store
 
 
 def _create_runs_app(adapter: APIServerAdapter) -> web.Application:
@@ -806,3 +817,202 @@ class TestRunsProviderAuthFailure:
                 assert status["status"] == "failed"
                 assert status["error"] == "⚠️ Provider authentication failed: No credentials found for provider 'nous'"
                 assert status["last_event"] == "run.failed"
+
+
+class TestRunIdempotency:
+    @pytest.mark.asyncio
+    async def test_same_key_and_body_returns_same_run_id(self, adapter, tmp_path):
+        _install_run_idempotency_store(adapter, tmp_path)
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "pong"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                headers = {"Idempotency-Key": "idem-same"}
+                resp1 = await cli.post("/v1/runs", json={"input": "hello"}, headers=headers)
+                resp2 = await cli.post("/v1/runs", json={"input": "hello"}, headers=headers)
+                data1 = await resp1.json()
+                data2 = await resp2.json()
+                await asyncio.sleep(0.1)
+
+                assert resp1.status == 202
+                assert resp2.status == 202
+                assert data2["run_id"] == data1["run_id"]
+                assert data2["idempotent_replay"] is True
+                assert mock_create.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_same_key_different_body_returns_conflict(self, adapter, tmp_path):
+        _install_run_idempotency_store(adapter, tmp_path)
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "pong"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                headers = {"Idempotency-Key": "idem-conflict"}
+                resp1 = await cli.post("/v1/runs", json={"input": "hello"}, headers=headers)
+                resp2 = await cli.post("/v1/runs", json={"input": "world"}, headers=headers)
+                data2 = await resp2.json()
+                await asyncio.sleep(0.1)
+
+                assert resp1.status == 202
+                assert resp2.status == 409
+                assert data2["error"]["code"] == "idempotency_conflict"
+                assert mock_create.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_same_key_different_session_scope_returns_conflict(
+        self, auth_adapter, tmp_path
+    ):
+        _install_run_idempotency_store(auth_adapter, tmp_path)
+        app = _create_runs_app(auth_adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(auth_adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "pong"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+                first = await cli.post(
+                    "/v1/runs",
+                    json={"input": "hello"},
+                    headers={
+                        "Authorization": "Bearer sk-secret",
+                        "Idempotency-Key": "idem-session-scope",
+                        "X-Hermes-Session-Key": "session-a",
+                    },
+                )
+                second = await cli.post(
+                    "/v1/runs",
+                    json={"input": "hello"},
+                    headers={
+                        "Authorization": "Bearer sk-secret",
+                        "Idempotency-Key": "idem-session-scope",
+                        "X-Hermes-Session-Key": "session-b",
+                    },
+                )
+                payload = await second.json()
+
+                assert first.status == 202
+                assert second.status == 409
+                assert payload["error"]["code"] == "idempotency_conflict"
+                await asyncio.sleep(0.1)
+                assert mock_create.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_acceptance_write_failure_fails_closed_before_spawn(
+        self, adapter, tmp_path
+    ):
+        store = _install_run_idempotency_store(adapter, tmp_path)
+        store.mark_accepted = MagicMock(side_effect=OSError("disk unavailable"))
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                response = await cli.post(
+                    "/v1/runs",
+                    json={"input": "hello"},
+                    headers={"Idempotency-Key": "idem-fail-closed"},
+                )
+                payload = await response.json()
+
+                assert response.status == 503
+                assert response.headers["Retry-After"] == "1"
+                assert payload["error"]["code"] == "idempotency_store_unavailable"
+                mock_create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_retries_spawn_exactly_one_run(self, adapter, tmp_path):
+        adapter._max_concurrent_runs = 0
+        _install_run_idempotency_store(adapter, tmp_path)
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "pong"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                responses = await asyncio.gather(*(
+                    cli.post(
+                        "/v1/runs",
+                        json={"input": "hello"},
+                        headers={"Idempotency-Key": "idem-concurrent"},
+                    )
+                    for _ in range(20)
+                ))
+                payloads = await asyncio.gather(*(response.json() for response in responses))
+                await asyncio.sleep(0.1)
+
+                assert {response.status for response in responses} == {202}
+                assert len({payload["run_id"] for payload in payloads}) == 1
+                assert mock_create.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_restart_replay_returns_same_run_without_spawning(self, tmp_path):
+        first_adapter = _make_adapter()
+        first_store = _install_run_idempotency_store(first_adapter, tmp_path)
+        first_app = _create_runs_app(first_adapter)
+        body = {"input": "hello", "session_id": "ios_share_session"}
+        headers = {"Idempotency-Key": "idem-restart"}
+
+        async with TestClient(TestServer(first_app)) as cli:
+            with patch.object(first_adapter, "_create_agent") as first_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "pong"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                first_create.return_value = mock_agent
+                first_response = await cli.post("/v1/runs", json=body, headers=headers)
+                first_payload = await first_response.json()
+                await asyncio.sleep(0.1)
+                assert first_create.call_count == 1
+
+        restarted_adapter = _make_adapter()
+        restarted_adapter._ensure_run_idempotency_store = AsyncMock(return_value=first_store)
+        restarted_app = _create_runs_app(restarted_adapter)
+        async with TestClient(TestServer(restarted_app)) as cli:
+            with patch.object(restarted_adapter, "_create_agent") as restarted_create:
+                replay_response = await cli.post("/v1/runs", json=body, headers=headers)
+                replay_payload = await replay_response.json()
+                recovered = await cli.get(f"/v1/runs/{first_payload['run_id']}")
+                recovered_payload = await recovered.json()
+
+                assert replay_response.status == 202
+                assert replay_payload["run_id"] == first_payload["run_id"]
+                assert replay_payload["status"] == "recovery_required"
+                assert replay_payload["idempotent_replay"] is True
+                assert recovered_payload["status"] == "recovery_required"
+                assert recovered_payload["recovery_required"] is True
+                restarted_create.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["", "   ", "x" * 257])
+    async def test_invalid_key_is_rejected_before_spawn(self, adapter, tmp_path, key):
+        _install_run_idempotency_store(adapter, tmp_path)
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                response = await cli.post(
+                    "/v1/runs",
+                    json={"input": "hello"},
+                    headers={"Idempotency-Key": key},
+                )
+                payload = await response.json()
+
+                assert response.status == 400
+                assert payload["error"]["code"] == "invalid_idempotency_key"
+                mock_create.assert_not_called()
