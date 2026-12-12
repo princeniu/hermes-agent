@@ -12,5 +12,6 @@ def test_xai_oauth_provider_label_is_not_collapsed_to_api_key_label():
 
 
 def test_xai_oauth_provider_labels_match_canonical_model_labels():
-    """Provider helpers should agree on the OAuth display label."""
+    """Provider helpers should agree on both model picker labels."""
+    assert get_label("xai") == provider_label("xai")
     assert get_label("xai-oauth") == provider_label("xai-oauth")
